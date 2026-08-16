@@ -6,12 +6,13 @@ Only bot-owner/authorized auditing. No destructive actions.
 from __future__ import annotations
 
 import json as _json
+import time as _time
 from pathlib import Path
 from typing import Annotated, Any, Optional
 
 import typer
 
-from telebotinfo.client import TelegramClient
+from telebotinfo.client import TelegramClient, TelegramError
 from telebotinfo.config import resolve_token
 from telebotinfo.output import emit
 from telebotinfo.poller import Poller
@@ -129,6 +130,78 @@ def webhook(
     """Show webhook config (getWebhookInfo). Blocks getUpdates if set."""
     with _client(token, timeout) as c:
         emit(c.get_webhook_info(), json, title="Webhook info")
+
+
+@app.command()
+def diag(
+    token: _TokenArg = None,
+    json: _JsonFlag = False,
+    timeout: _TimeoutArg = 60.0,
+) -> None:
+    """Run all health checks: identity, scope, webhook, reachability, latency."""
+    rows: list[dict[str, str]] = []
+
+    def add(check: str, status: str, detail: str) -> None:
+        rows.append({"check": check, "status": status, "detail": detail})
+
+    with _client(token, timeout) as c:
+        # 1. Identity / token validity
+        try:
+            t0 = _time.monotonic()
+            me = c.get_me()
+            latency_ms = int((_time.monotonic() - t0) * 1000)
+            flags = ", ".join(k for k in ("is_bot", "can_join_groups", "can_read_all_group_messages") if me.get(k))
+            add(
+                "Token/identity",
+                "PASS",
+                f"@{me.get('username')} id={me.get('id')} {flags} (latency {latency_ms}ms)",
+            )
+        except TelegramError as e:
+            add("Token/identity", "FAIL", str(e))
+            emit(rows, json, title="Diagnostics")
+            return
+
+        # 2. Token scope
+        try:
+            rights = c.get_my_default_administrator_rights()
+            if not rights:
+                add("Token scope", "WARN", "no custom default admin rights (bot defaults)")
+            else:
+                perms = ", ".join(k for k, v in rights.items() if v is True) or "none"
+                add("Token scope", "PASS", f"custom rights: {perms}")
+        except TelegramError as e:
+            add("Token scope", "FAIL", str(e))
+
+        # 3. Webhook
+        try:
+            wh = c.get_webhook_info()
+            if wh.get("url"):
+                pending = wh.get("pending_update_count", 0)
+                detail = f"url={wh['url']} pending={pending}"
+                if wh.get("last_error_message"):
+                    detail += f" | last_error={wh['last_error_message']}"
+                add("Webhook", "WARN", detail)
+            else:
+                add("Webhook", "PASS", "none set (uses polling)")
+        except TelegramError as e:
+            add("Webhook", "FAIL", str(e))
+
+        # 4. Reachability (getUpdates) — skipped when a webhook is set (409 conflict)
+        try:
+            t0 = _time.monotonic()
+            updates = c.get_updates(limit=1, timeout=1)
+            latency_ms = int((_time.monotonic() - t0) * 1000)
+            if updates:
+                add("Reachability", "PASS", f"endpoint responds, {len(updates)} queued (latency {latency_ms}ms)")
+            else:
+                add("Reachability", "PASS", f"endpoint responds, no queued updates (latency {latency_ms}ms)")
+        except TelegramError as e:
+            if e.error_code == 409:
+                add("Reachability", "SKIP", "webhook set — polling unavailable by design")
+            else:
+                add("Reachability", "FAIL", str(e))
+
+    emit(rows, json, title="Diagnostics")
 
 
 @app.command()
